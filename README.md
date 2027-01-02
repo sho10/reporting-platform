@@ -69,6 +69,54 @@ Delivery is **at least once**. A crash after a database failure but before Redis
 
 Compose uses the existing Redis service with its image defaults, no configured named Redis volume and no explicit append-only logging. Worker restarts retain counts while Redis retains its data. Redis data loss, eviction or container replacement can reset counts. Durable recovery across Redis loss would require separately planned persistence and backup settings.
 
+## Local DLQ inspection and replay
+
+Use the worker image built from this checkout with an already running Kafka broker and existing topics. The examples use a one-off CLI process on the Compose network. They do not start another ingestion worker. From the repository root in a POSIX shell, define this helper and list metadata.
+
+```sh
+reporting_dlq() {
+    docker compose run --rm --no-deps -T worker npm run --silent dlq -- "$@"
+}
+reporting_dlq list
+reporting_dlq list --category retry_exhausted --limit 100 --timeout-ms 30000
+```
+
+Alternatively, from `backend` with Node 22, installed dependencies and a reachable `KAFKA_BROKERS`, use `npm run --silent dlq -- list`. The Compose broker advertises an internal hostname.
+
+Each output line is JSON. Choose **dlqPartition and dlqOffset** from the listing. The other partition and offset identify the original source message. Multiple DLQ records may have the same source ID. Replace the example coordinates below with your chosen record.
+
+```sh
+reporting_dlq show --partition 1 --offset 42
+reporting_dlq show --partition 1 --offset 42 --show-payload
+```
+
+- `list` scans from retained partition starts up to the high watermarks observed at startup. The limit counts scanned records before filtering (default 50, range 1–1000). Results have no global time ordering. Filter by `empty_value`, `malformed_json`, `invalid_event` or `retry_exhausted`. For a known coordinate use `show` directly.
+- Each command has a 20-second deadline including group startup, input and publication. Set `--timeout-ms` from 1 to 120000. A timeout or malformed envelope exits nonzero. Earlier listing lines can be partial results.
+- A unique `reporting-dlq-inspect-` consumer group uses no automatic or manual commits. Targeted reads seek locally. Inspection never changes the writer's position or acknowledges a DLQ record for another consumer.
+- Metadata includes source coordinates, deterministic ID, Kafka timestamp, category, sanitized reasons, failure time and any retry history. Only `show --show-payload` prints the original key and payload. Each non-null value includes exact Base64 and decoded UTF-8 text when valid. Invalid UTF-8 has a null text field. Text need not be JSON. Keep output out of logs, shared terminals and tickets. Base64 is reversible.
+
+### Replay one message
+
+For an exhausted record, validate first, then explicitly confirm the same selection. The CLI checks the original event against the ingestion schema and preserves its payload bytes, account, event ID, occurrence timestamp and original Kafka key, including null or binary keys.
+
+```sh
+reporting_dlq replay --partition 1 --offset 42 --dry-run
+reporting_dlq replay --partition 1 --offset 42 --confirm
+```
+
+For a validation failure, supply **one corrected event object** on standard input, up to 1,500,000 bytes. For example, with a protected local JSON file and a validation failure at partition 0, offset 7, run both commands with the same reviewed input.
+
+```sh
+reporting_dlq replay --partition 0 --offset 7 --stdin --dry-run < corrected-event.json
+reporting_dlq replay --partition 0 --offset 7 --stdin --confirm < corrected-event.json
+```
+
+The CLI refuses the original invalid payload, arrays, malformed corrections and corrections to exhausted records. It validates the corrected event and uses its account ID as the Kafka key, as the ingestion API does. Review identity and time fields yourself when correcting data. Avoid passing event content on the command line.
+
+Dry runs validate locally after reading Kafka and never publish. Confirmation sends one message to `reporting.events.v1`. A `kafka_acknowledged` result gives its new partition and offset. **ClickHouse ingestion remains unverified.** The existing worker uses that new source coordinate for a fresh Redis retry budget with normal backoff. Another exhausted event creates a new DLQ record. The CLI never clears retry state, resets group offsets or removes the selected record. Normal broker retention still applies.
+
+Replay is at least once. A timeout or missing acknowledgement can leave publication uncertain. Check the outcome before repeating a command. Each confirmation can produce another message. Deterministic dead-letter IDs provide no replay lock. Existing ClickHouse deduplication only covers matching account, occurrence timestamp and event ID.
+
 ## API
 
 - POST `/api/events`: JSON array of events, ingestion API key required.
@@ -83,7 +131,7 @@ Frontend: `cd frontend && npm install && npm run build`.
 
 ### Isolated Kafka, ClickHouse and Redis integration test
 
-Run from the project root with Docker Compose v2. Use a fresh project name for each run. The test requires empty Kafka topics and writes synthetic data only. It also interrupts a worker during backoff using a closed ClickHouse port, restarts it and checks the stored budget, DLQ record and post-commit cleanup. No host ports are published. The final command removes only this temporary project's containers and volumes.
+Run from the project root with Docker Compose v2. Use a fresh project name for each run. The test requires empty Kafka topics and writes synthetic data only. It also interrupts a worker during backoff using a closed ClickHouse port, restarts it and checks the stored budget, DLQ record and post-commit cleanup. It exercises inspection, dry runs and confirmed replays against both failing and healthy workers, including retry state and ClickHouse deduplication. No host ports are published. The final command removes only this temporary project's containers and volumes.
 
 ```sh
 project="dlqtest-$(date +%s)-$$"

@@ -7,6 +7,30 @@ import { db, kafka, topic, dlqTopic, ensureTopic } from "../src/clients.js";
 import { retryClient } from "../src/retry.js";
 import { processBatch } from "../src/batch.js";
 
+async function cli(args: string[], input?: string, expected = 0) {
+	const child = spawn(process.execPath, ["--import", "tsx", "src/dlq-cli.ts", ...args], {
+		timeout: 30000,
+	});
+	let stdout = "",
+		stderr = "";
+	child.stdout.on("data", (chunk) => (stdout += chunk));
+	child.stderr.on("data", (chunk) => (stderr += chunk));
+	child.stdin.end(input);
+	const [code] = await once(child, "close");
+	assert.equal(code, expected, stderr);
+	if (expected) {
+		assert.match(stderr, /timed out|Invalid replay event|not found/);
+		assert.equal(stdout, "");
+		return [];
+	}
+	assert.equal(stderr, "");
+	return stdout
+		.trim()
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => JSON.parse(line));
+}
+
 async function eventually(check: () => Promise<boolean>) {
 	for (let i = 0; i < 120; i++) {
 		if (await check()) return;
@@ -182,4 +206,106 @@ test("existing source, repeated initialization, uncommitted restart, FINAL and r
 	assert.deepEqual(record.details, ["clickhouse_insert_failed"]);
 	assert.equal(record.payloadBase64, Buffer.from(value).toString("base64"));
 	assert.equal(record.keyBase64, invalid.toString("base64"));
+
+	// Stage 3 exercises the CLI as a separate process against retained records.
+	const snapshot = async () =>
+		Promise.all([
+			admin.fetchTopicOffsets(topic),
+			admin.fetchTopicOffsets(dlqTopic),
+			admin.fetchOffsets({ groupId, topics: [topic] }),
+			admin.fetchOffsets({ groupId: "synthetic-exhausted", topics: [dlqTopic] }),
+		]);
+	await stopWorker();
+	const before = await snapshot();
+	await cli(["list", "--timeout-ms", "1"], undefined, 1);
+	const list = await cli(["list"]);
+	assert.equal(list.length, 3);
+	assert.equal((await cli(["list", "--limit", "1"])).length, 1);
+	const filtered = await cli(["list", "--category", "retry_exhausted"]);
+	assert.equal(filtered.length, 1);
+	const [selected] = filtered;
+	assert.equal(selected.id, record.id);
+	assert.equal(selected.attempts, 2);
+	assert.equal(selected.payloadBase64, undefined);
+	assert.equal(selected.keyBase64, undefined);
+	const coordinates = (row: typeof selected) => [
+		"--partition",
+		String(row.dlqPartition),
+		"--offset",
+		row.dlqOffset,
+	];
+	const at = coordinates(selected);
+	assert.deepEqual(await cli(["show", ...at]), filtered);
+	const [original] = await cli(["show", ...at, "--show-payload"]);
+	assert.equal(original.payload.utf8, value);
+	assert.equal(original.key.base64, record.keyBase64);
+	assert.equal(original.key.utf8, null);
+	await cli(["show", "--partition", "1", "--offset", "999999"], undefined, 1);
+	const malformed = coordinates(list.find((row) => row.category === "malformed_json"));
+	await cli(["replay", ...malformed, "--stdin", "--confirm"], "{}", 1);
+	assert.equal((await cli(["replay", ...at, "--dry-run"]))[0].status, "dry-run");
+	assert.deepEqual(await snapshot(), before);
+	for (const group of (await admin.listGroups()).groups.filter((g) =>
+		g.groupId.startsWith("reporting-dlq-inspect-"),
+	)) {
+		const [offsets] = await admin.fetchOffsets({ groupId: group.groupId, topics: [dlqTopic] });
+		assert.ok(offsets.partitions.every((p) => p.offset === "-1"));
+	}
+
+	const [ack] = await cli(["replay", ...at, "--confirm"]);
+	assert.equal(ack.status, "kafka_acknowledged");
+	assert.equal(ack.ingestionVerified, false);
+	const nextId = `${topic}:${ack.partition}:${ack.offset}`;
+	assert.notEqual(nextId, record.id);
+	const nextState = async () => (await redis.store.read(["processing-retry:" + nextId]))[0];
+	assert.equal(await nextState(), null);
+	worker = startOffline();
+	await eventually(async () => (await nextState())?.attempts === 1);
+	await eventually(async () => (await nextState()) === null);
+	await stopWorker();
+	const failedAgain = await cli(["list", "--category", "retry_exhausted"]);
+	const newRecord = failedAgain.find((row) => row.id === nextId);
+	assert.equal(newRecord.attempts, 2);
+	assert.notEqual(newRecord.firstFailedAt, record.firstFailedAt);
+	assert.deepEqual(await cli(["show", ...at, "--show-payload"]), [original]);
+
+	worker = spawn(process.execPath, ["--import", "tsx", "src/worker.ts"], { stdio: "inherit" });
+	const corrected = { ...event, id: "550e8400-e29b-41d4-a716-446655440003" };
+	const correction = JSON.stringify(corrected);
+	assert.equal(
+		(await cli(["replay", ...malformed, "--stdin", "--dry-run"], correction))[0].status,
+		"dry-run",
+	);
+	const [fixed] = await cli(["replay", ...malformed, "--stdin", "--confirm"], correction);
+	assert.equal(fixed.status, "kafka_acknowledged");
+	const [replayed] = await cli(["replay", ...at, "--confirm"]);
+	const [repeated] = await cli(["replay", ...at, "--confirm"]);
+	assert.equal(replayed.partition, repeated.partition);
+	assert.ok(BigInt(repeated.offset) > BigInt(replayed.offset));
+	await eventually(async () => {
+		const [committed] = await admin.fetchOffsets({ groupId, topics: [topic] });
+		return [fixed, repeated].every((a) =>
+			committed.partitions.some(
+				(p) => p.partition === a.partition && BigInt(p.offset) > BigInt(a.offset),
+			),
+		);
+	});
+	const stored = await db.query({
+		query: "SELECT id,account_id,toUnixTimestamp64Milli(timestamp) AS ms FROM events FINAL ORDER BY id",
+		format: "JSONEachRow",
+	});
+	const rows = await stored.json<{ id: string; account_id: string; ms: string }>();
+	assert.equal(rows.length, 4);
+	assert.deepEqual(
+		rows.slice(2).map((r) => r.id),
+		[JSON.parse(value).id, corrected.id],
+	);
+	assert.ok(
+		rows.every(
+			(row) =>
+				row.account_id === event.accountId &&
+				Number(row.ms) === Date.parse(event.timestamp),
+		),
+	);
+	assert.deepEqual(await cli(["show", ...at, "--show-payload"]), [original]);
 });

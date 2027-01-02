@@ -4,6 +4,7 @@
 	"type": "module",
 	"scripts": {
 		"start": "tsx src/api.ts",
+		"dlq": "tsx src/dlq-cli.ts",
 		"worker": "tsx src/worker.ts",
 		"test": "tsx --test test/*.test.ts",
 		"typecheck": "tsc --noEmit"

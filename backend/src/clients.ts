@@ -1,5 +1,5 @@
 import { Kafka } from "kafkajs";
-import { createClient } from "@clickhouse/client";
+import { createClient, ClickHouseLogLevel } from "@clickhouse/client";
 export const topic = "reporting.events.v1";
 
 export const dlqTopic = `${topic}.dlq`;
@@ -15,6 +15,8 @@ export const db = createClient({
 	password: process.env.CLICKHOUSE_PASSWORD || "local-dev-only",
 	database: "reporting",
 	request_timeout: 30000,
+	// Client diagnostics can include raw query and connection details.
+	log: { level: ClickHouseLogLevel.OFF },
 });
 
 export async function ensureTopic() {

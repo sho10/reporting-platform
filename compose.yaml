@@ -60,7 +60,11 @@ services:
     worker:
         build: ./backend
         command: [npm, run, worker]
-        environment: *backend_env
+        environment:
+            <<: *backend_env
+            PROCESSING_MAX_ATTEMPTS: ${PROCESSING_MAX_ATTEMPTS-4}
+            PROCESSING_INITIAL_DELAY_MS: ${PROCESSING_INITIAL_DELAY_MS-1000}
+            PROCESSING_MAX_DELAY_MS: ${PROCESSING_MAX_DELAY_MS-30000}
         depends_on: *deps
         restart: on-failure
     frontend:

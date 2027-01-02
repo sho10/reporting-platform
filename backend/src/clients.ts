@@ -1,10 +1,14 @@
 import { Kafka } from "kafkajs";
 import { createClient } from "@clickhouse/client";
 export const topic = "reporting.events.v1";
+
+export const dlqTopic = `${topic}.dlq`;
+
 export const kafka = new Kafka({
 	clientId: "reporting",
 	brokers: (process.env.KAFKA_BROKERS || "localhost:9092").split(","),
 });
+
 export const db = createClient({
 	url: process.env.CLICKHOUSE_URL || "http://localhost:8123",
 	username: process.env.CLICKHOUSE_USER || "reporting",
@@ -12,11 +16,26 @@ export const db = createClient({
 	database: "reporting",
 	request_timeout: 30000,
 });
+
 export async function ensureTopic() {
 	const admin = kafka.admin();
 	await admin.connect();
 	try {
-		await admin.createTopics({ topics: [{ topic, numPartitions: 3, replicationFactor: 1 }] });
+		// Separate calls also handle volumes where only the source already exists.
+		const defaults = { numPartitions: 3, replicationFactor: 1 };
+		const existing = await admin.listTopics();
+		if (!existing.includes(topic))
+			await admin.createTopics({ topics: [{ topic, ...defaults }] });
+		if (existing.includes(dlqTopic)) return;
+		await admin.createTopics({
+			topics: [
+				{
+					topic: dlqTopic,
+					...defaults,
+					configEntries: [{ name: "max.message.bytes", value: String(2 * 1024 * 1024) }],
+				},
+			],
+		});
 	} finally {
 		await admin.disconnect();
 	}

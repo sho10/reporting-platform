@@ -1,16 +1,16 @@
 {
-  "name": "reporting-platform",
-  "version": "1.0.0",
-  "description": "Self-hosted event analytics platform built with Node.js, Express, TypeScript, Kafka, ClickHouse, Redis and React.",
-  "main": "index.js",
-  "scripts": {
-  "format": "prettier --write .",
-  "format:check": "prettier --check ."
-},
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "devDependencies": {
-    "prettier": "3.10.3"
-  }
+	"name": "reporting-platform",
+	"version": "1.0.0",
+	"description": "Self-hosted event analytics platform built with Node.js, Express, TypeScript, Kafka, ClickHouse, Redis and React.",
+	"main": "index.js",
+	"scripts": {
+		"format": "prettier --write .",
+		"format:check": "prettier --check ."
+	},
+	"keywords": [],
+	"author": "",
+	"license": "ISC",
+	"devDependencies": {
+		"prettier": "3.10.3"
+	}
 }

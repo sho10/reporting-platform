@@ -3,6 +3,7 @@ import { createClient } from "redis";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { batchSchema, filtersSchema } from "./schema.js";
 import { db, kafka, topic, ensureTopic } from "./clients.js";
+
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "1mb" }));
@@ -11,9 +12,11 @@ const redis = createClient({
 	url: process.env.REDIS_URL || "redis://localhost:6379",
 	disableOfflineQueue: true,
 });
+
 redis.on("error", (e) => console.error("Redis:", e.message));
 void redis.connect().catch(console.error);
 const key = process.env.INGEST_API_KEY || "local-dev-key";
+
 app.get("/api/health", (_req, res) => res.json({ status: "ok" }));
 app.post("/api/events", async (req, res, next) => {
 	try {
@@ -116,9 +119,12 @@ app.use(
 		res.status(500).json({ error: "Request failed" });
 	},
 );
+
 await ensureTopic();
 await producer.connect();
+
 const server = app.listen(3000, "0.0.0.0", () => console.log("API ready"));
+
 for (const signal of ["SIGTERM", "SIGINT"])
 	process.once(signal, () => {
 		server.close(async () => {

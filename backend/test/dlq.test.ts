@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { displayBytes, options, parseRecord, replay } from "../src/dlq.js";
+import { options } from "../src/dlq-cli.js";
+import { displayBytes, parseRecord, replay } from "../src/dlq.js";
 import { topic } from "../src/clients.js";
 
 const event = {

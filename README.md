@@ -71,6 +71,8 @@ Compose uses the existing Redis service with its image defaults, no configured n
 
 ## Local DLQ inspection and replay
 
+The CLI in `backend/src/dlq-cli.ts` handles arguments, stdin, output and exit codes. The reusable `dlqService` in `backend/src/dlq-service.ts` provides `list`, `get`, `original` and `replay`. Each call owns its Kafka resources and supports a timeout and an optional `AbortSignal`. Only `original` returns message bytes. Replay requires an explicit boolean confirmation, with `false` selecting a dry run. Shared envelope and event checks remain in `dlq.ts`.
+
 Use the worker image built from this checkout with an already running Kafka broker and existing topics. The examples use a one-off CLI process on the Compose network. They do not start another ingestion worker. From the repository root in a POSIX shell, define this helper and list metadata.
 
 ```sh

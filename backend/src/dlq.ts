@@ -1,15 +1,22 @@
-import { parseArgs } from "node:util";
 import { z } from "zod";
 import { topic } from "./clients.js";
 import { eventSchema } from "./schema.js";
 
-export class CliError extends Error {}
-const category = z.enum(["empty_value", "malformed_json", "invalid_event", "retry_exhausted"]);
-const partition = z.number().int().nonnegative().max(2147483647);
-const offset = z
+export class DlqError extends Error {}
+export const category = z.enum([
+	"empty_value",
+	"malformed_json",
+	"invalid_event",
+	"retry_exhausted",
+]);
+export const partition = z.number().int().nonnegative().max(2147483647);
+export const offset = z
 	.string()
 	.regex(/^(0|[1-9]\d{0,18})$/)
 	.refine((s) => BigInt(s) <= 9223372036854775807n);
+export const scanLimit = z.number().int().min(1).max(1000);
+export const timeoutMs = z.number().int().min(1).max(120000);
+export const selection = z.object({ partition, offset }).strict();
 const bytes = z
 	.string()
 	.refine((s) => Buffer.from(s, "base64").toString("base64") === s)
@@ -84,7 +91,7 @@ export function parseRecord(message: { key: Buffer | null; value: Buffer | null 
 			throw Error();
 		return { metadata, key, payload };
 	} catch {
-		throw new CliError("Invalid DLQ envelope");
+		throw new DlqError("Invalid DLQ envelope");
 	}
 }
 export type Letter = ReturnType<typeof parseRecord>;
@@ -98,59 +105,6 @@ export function displayBytes(value: Buffer | null) {
 	}
 }
 
-export function options(args: string[]) {
-	const [command, ...rest] = args;
-	const { values: v, tokens } = parseArgs({
-		args: rest,
-		tokens: true,
-		options: {
-			partition: { type: "string" },
-			offset: { type: "string" },
-			category: { type: "string" },
-			limit: { type: "string" },
-			"timeout-ms": { type: "string" },
-			"show-payload": { type: "boolean" },
-			stdin: { type: "boolean" },
-			"dry-run": { type: "boolean" },
-			confirm: { type: "boolean" },
-		},
-	});
-	const names = tokens.map((t) => (t.kind === "option" ? t.name : ""));
-	const list = command === "list",
-		replay = command === "replay";
-	if (
-		!["list", "show", "replay"].includes(command) ||
-		new Set(names).size !== names.length ||
-		(list
-			? v.partition !== undefined || v.offset !== undefined
-			: v.category !== undefined || v.limit !== undefined) ||
-		(replay
-			? !!v.confirm === !!v["dry-run"] || v["show-payload"]
-			: v.confirm || v["dry-run"] || v.stdin) ||
-		(list && v["show-payload"])
-	)
-		throw Error();
-	const integer = z
-		.string()
-		.regex(/^(0|[1-9]\d*)$/)
-		.transform(Number);
-	return {
-		command,
-		selection: list
-			? undefined
-			: {
-					partition: partition.parse(integer.parse(v.partition)),
-					offset: offset.parse(v.offset),
-				},
-		category: category.optional().parse(v.category),
-		limit: integer.pipe(z.number().min(1).max(1000)).parse(v.limit ?? "50"),
-		timeout: integer.pipe(z.number().min(1).max(120000)).parse(v["timeout-ms"] ?? "20000"),
-		showPayload: v["show-payload"],
-		stdin: v.stdin,
-		confirm: v.confirm,
-	};
-}
-
 export async function replay(
 	letter: Letter,
 	corrected: Buffer | undefined,
@@ -159,28 +113,28 @@ export async function replay(
 ) {
 	const original = letter.metadata.category === "retry_exhausted";
 	if (original !== (corrected === undefined))
-		throw new CliError("Only validation failures require and accept --stdin");
+		throw new DlqError("Only validation failures require and accept --stdin");
 	const value = corrected ?? letter.payload;
-	if (!value || value.length > 1500000) throw new CliError("Missing or oversized event");
+	if (!value || value.length > 1500000) throw new DlqError("Missing or oversized event");
 	let event;
 	try {
 		event = eventSchema.parse(JSON.parse(utf8.decode(value)));
 		if (!Number.isFinite(Date.parse(event.timestamp))) throw Error();
 	} catch {
-		throw new CliError("Invalid replay event");
+		throw new DlqError("Invalid replay event");
 	}
 	const key = original ? letter.key : Buffer.from(event.accountId);
-	if (!confirm) return { status: "dry-run", id: letter.metadata.id };
+	if (!confirm) return { status: "dry-run" as const, id: letter.metadata.id };
 	try {
 		const result = await publish(key, original ? value : Buffer.from(JSON.stringify(event)));
 		return {
-			status: "kafka_acknowledged",
+			status: "kafka_acknowledged" as const,
 			id: letter.metadata.id,
 			topic,
 			...result,
 			ingestionVerified: false,
 		};
 	} catch {
-		throw new CliError("Kafka publication unconfirmed. Check before retrying.");
+		throw new DlqError("Kafka publication unconfirmed. Check before retrying.");
 	}
 }

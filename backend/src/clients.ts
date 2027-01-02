@@ -4,10 +4,13 @@ export const topic = "reporting.events.v1";
 
 export const dlqTopic = `${topic}.dlq`;
 
-export const kafka = new Kafka({
+const kafkaConfig = {
 	clientId: "reporting",
 	brokers: (process.env.KAFKA_BROKERS || "localhost:9092").split(","),
-});
+};
+export const kafka = new Kafka(kafkaConfig);
+// Keep inspection diagnostics out of callers' logs without muting the shared client.
+export const inspectionKafka = new Kafka({ ...kafkaConfig, logCreator: () => () => {} });
 
 export const db = createClient({
 	url: process.env.CLICKHOUSE_URL || "http://localhost:8123",

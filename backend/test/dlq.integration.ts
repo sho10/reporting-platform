@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { db, kafka, topic, dlqTopic, ensureTopic } from "../src/clients.js";
+import { dlqService } from "../src/dlq-service.js";
 import { retryClient } from "../src/retry.js";
 import { processBatch } from "../src/batch.js";
 
@@ -235,6 +236,18 @@ test("existing source, repeated initialization, uncommitted restart, FINAL and r
 		row.dlqOffset,
 	];
 	const at = coordinates(selected);
+	const target = { partition: selected.dlqPartition, offset: selected.dlqOffset };
+	const [inspected, originalBytes, dryRun, matching] = await Promise.all([
+		dlqService.get(target),
+		dlqService.original(target),
+		dlqService.replay(target, { confirm: false }),
+		dlqService.list({ category: "retry_exhausted", limit: 3 }),
+	]);
+	assert.deepEqual(inspected, selected);
+	assert.deepEqual(matching, filtered);
+	assert.deepEqual(originalBytes.payload, Buffer.from(value));
+	assert.deepEqual(originalBytes.key, invalid);
+	assert.equal(dryRun.status, "dry-run");
 	assert.deepEqual(await cli(["show", ...at]), filtered);
 	const [original] = await cli(["show", ...at, "--show-payload"]);
 	assert.equal(original.payload.utf8, value);
